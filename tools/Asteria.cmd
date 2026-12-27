@@ -115,7 +115,10 @@ function Set-AsteriaModel([bool]$UseGpu) {
     # 本家の版で CPU に固定するための環境変数。残っていると、設定より優先されて GPU で動かない。
     Remove-Item Env:KOTORI_LM_DEVICE -ErrorAction SilentlyContinue
     $mode = if ($UseGpu) { 'ai_model_accurate' } else { 'ai_model_light' }
-    $tool = Start-Process -FilePath (Join-Path $dir 'mozc_tool.exe') -ArgumentList "--mode=$mode" -Wait -PassThru
+    $tool = Start-Process -FilePath (Join-Path $dir 'mozc_tool.exe') -ArgumentList "--mode=$mode" -PassThru
+    # Start-Process -Wait は、mozc_tool が起動し直した変換サーバーの終了まで待ってしまう。mozc_tool だけを待つ。
+    $null = $tool.Handle
+    if (-not $tool.WaitForExit(30000)) { throw 'AI モデルの切り替えが 30 秒たっても終わりません。Asteria status で確かめてください。' }
     if ($tool.ExitCode -ne 0) {
         throw 'AI モデルを切り替えられませんでした。入っている Asteria が、このフォークの版か確かめてください。'
     }
