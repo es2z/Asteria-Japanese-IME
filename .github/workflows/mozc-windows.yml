@@ -131,8 +131,34 @@ jobs:
             kotori/target/kotori/zenz-v2.5-small-q8_0.gguf
             kotori/target/kotori/genmai-310M-q8_0.gguf
           key: zenz-v2.5-small-genmai-310M-q8_0-${{ hashFiles('kotori/training/zenz/*', 'kotori/training/genmai/*') }}-${{ hashFiles('kotori/.gitmodules') }}
-      - name: モデルを作る
+      # Fork: genmai-310M の配布元(Hugging Face)が匿名で取れなくなった(401、2026-12-27)。本家が公開した
+      # AsteriaModels64.msi(parts.json の SHA-256 で確かめる)から、同じモデルを取り出す。
+      - name: 公開済みのモデルを取り出す
+        id: published
         if: steps.zenz.outputs.cache-hit != 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -X utf8 kotori/mozc/tools/parts.py fetch AsteriaModels64.msi --out models.msi
+          if ($LASTEXITCODE -eq 3) { exit 0 }
+          if ($LASTEXITCODE -ne 0) { throw '公開済みのモデルを取得できない' }
+          $msi = (Resolve-Path models.msi).Path
+          $out = Join-Path (Get-Location).Path 'models-extracted'
+          $p = Start-Process msiexec -ArgumentList "/a `"$msi`" /qn TARGETDIR=`"$out`"" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "モデルを取り出せない(終了コード $($p.ExitCode))" }
+          New-Item -ItemType Directory -Force kotori/target/kotori | Out-Null
+          foreach ($name in @('zenz-v2.5-small-q8_0.gguf', 'genmai-310M-q8_0.gguf', 'tinyswallow-1.5b-q5_k_m.gguf')) {
+            $file = @(Get-ChildItem $out -Recurse -File -Filter $name)
+            if ($file.Count -ne 1) { throw "$name が MSI にない" }
+            Move-Item $file[0].FullName "kotori/target/kotori/$name" -Force
+          }
+          Remove-Item $out -Recurse -Force
+          Remove-Item $msi
+          'ok=true' >> $env:GITHUB_OUTPUT
+          exit 0
+      - name: モデルを作る
+        if: steps.zenz.outputs.cache-hit != 'true' && steps.published.outputs.ok != 'true'
         shell: bash
         working-directory: kotori
         run: |
@@ -150,7 +176,7 @@ jobs:
           path: kotori/target/kotori/tinyswallow-1.5b-q5_k_m.gguf
           key: llm-tinyswallow-1.5b-q5_k_m-${{ hashFiles('kotori/training/llm/*') }}
       - name: LLM を作る
-        if: steps.llm.outputs.cache-hit != 'true'
+        if: steps.llm.outputs.cache-hit != 'true' && steps.published.outputs.ok != 'true'
         shell: bash
         working-directory: kotori
         run: |
