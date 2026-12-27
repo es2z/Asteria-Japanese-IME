@@ -1,3 +1,9 @@
+es2z フォークの変更。0001〜0003 の後に当てる(作り直し方は README.md の「変更のしかた」)。
+
+- 設定 asteria_ai_model: 高精度(GPU)と軽量(CPU、mitsume)。替えたら変換エンジンを起動し直す
+- 設定 asteria_tab_prediction: オフなら入力中の窓を出さず、Tab も効かない
+- mozc_tool の --mode=ai_model_light と ai_model_accurate
+
 diff --git a/src/engine/engine_converter.cc b/src/engine/engine_converter.cc
 index c57eda3..70e227f 100644
 --- a/src/engine/engine_converter.cc
