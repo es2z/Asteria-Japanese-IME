@@ -1,0 +1,363 @@
+diff --git a/src/engine/engine_converter.cc b/src/engine/engine_converter.cc
+index c57eda3..70e227f 100644
+--- a/src/engine/engine_converter.cc
++++ b/src/engine/engine_converter.cc
+@@ -2250,6 +2250,8 @@ bool EngineConverter::KotoriIsConversionSuggestion(const converter::Candidate& c
+ 
+ bool EngineConverter::KotoriSuggestionVisible() const {
+   if (!KotoriCompletionsOnly()) return true;
++  // Fork: 「入力中の予測」がオフなら、候補は作るが窓には出さない。
++  if (!config_->asteria_tab_prediction()) return false;
+   return !kotori_suggestion_hidden_ && CheckState(SUGGESTION) && candidate_list_.size() > 0;
+ }
+ 
+diff --git a/src/engine/engine_converter_test.cc b/src/engine/engine_converter_test.cc
+index 4b14d71..87c90a2 100644
+--- a/src/engine/engine_converter_test.cc
++++ b/src/engine/engine_converter_test.cc
+@@ -4211,6 +4211,20 @@ TEST_F(EngineConverterTest, KotoriSuggestionShowsOnlyCompletions) {
+   config_->set_kotori_suggest_min_chars(4);
+   converter.Suggest(*composer_, commands::Context());
+   EXPECT_EQ(shown().size(), 2);
++  // Fork: 「入力中の予測」をオフにすると、窓を出さない。下の Space の結果は変わらない。
++  config_->set_asteria_tab_prediction(false);
++  converter.Suggest(*composer_, commands::Context());
++  EXPECT_TRUE(shown().empty());
++  EXPECT_FALSE(converter.KotoriSuggestionVisible());
++  EXPECT_TRUE(converter.Convert(*composer_, commands::Context()));
++  commands::Output converted;
++  converter.FillOutput(*composer_, &converted);
++  ASSERT_EQ(converted.preedit().segment_size(), 1);
++  EXPECT_EQ(converted.preedit().segment(0).value(), "今日は");
++  converter.Cancel();
++  config_->set_asteria_tab_prediction(true);
++  converter.Suggest(*composer_, commands::Context());
++  EXPECT_EQ(shown().size(), 2);
+   // 窓を出さない欄。
+   converter.KotoriHideSuggestionDisplay();
+   EXPECT_TRUE(shown().empty());
+diff --git a/src/gui/config_dialog/kotori_settings_bridge.cc b/src/gui/config_dialog/kotori_settings_bridge.cc
+index 4844344..dc61031 100644
+--- a/src/gui/config_dialog/kotori_settings_bridge.cc
++++ b/src/gui/config_dialog/kotori_settings_bridge.cc
+@@ -95,6 +95,8 @@ constexpr Field kFields[] = {
+     {"asteria_space_skips_reading_top", 0, 0},
+     {"asteria_doubtful_words_first", 0, 0},
+     {"asteria_mistake_action", 0, 2},
++    {"asteria_ai_model", 0, 1},
++    {"asteria_tab_prediction", 0, 0},
+     {"kotori_recent_conversions", 0, 0},
+ };
+ 
+@@ -381,11 +383,23 @@ QJsonObject KotoriSettingsBridge::Save(const QJsonObject &request) {
+   if (config.asteria_use_integrated_gpu() != base_.asteria_use_integrated_gpu()) {
+     notices.append(QString::fromUtf8("内蔵 GPU の設定は、PC を再起動すると有効になります。"));
+   }
++  // Fork: AI を替えたら、変換エンジンをすぐ起動し直す。動いたまま外すと、GPU のメモリが少し残る。
++  const bool restart_engine = config.asteria_ai_model() != base_.asteria_ai_model();
+   QString message;
+   if (config.SerializeAsString() != base_.SerializeAsString() &&
+       !StoreConfig(config, &message)) {
+     return Fail(message);
+   }
++  if (restart_engine) {
++    // 終了に失敗しても、設定は保存できていて、次の変換で切り替わる。
++    client_->Shutdown();
++    if (client_->CheckVersionOrRestartServer()) {
++      notices.append(QString::fromUtf8("AI モデルを切り替えました。読み込みに数秒かかります。"));
++    } else {
++      notices.append(QString::fromUtf8(
++          "設定は保存しましたが、変換エンジンを起動し直せませんでした。次に文字を打つと切り替わります。"));
++    }
++  }
+   // Windows の設定と応援のお願いは、変わったときだけ書く(部分的な失敗を成功と見せない)。
+   const QJsonObject env = request.value("env").toObject();
+   if (env.contains("imeHotKeyDisabled")) {
+diff --git a/src/gui/config_dialog/kotori_settings_bridge_test.cc b/src/gui/config_dialog/kotori_settings_bridge_test.cc
+index 407ab62..f625193 100644
+--- a/src/gui/config_dialog/kotori_settings_bridge_test.cc
++++ b/src/gui/config_dialog/kotori_settings_bridge_test.cc
+@@ -349,6 +349,40 @@ TEST_F(KotoriSettingsBridgeTest, DoubtfulWordsFirst) {
+   EXPECT_FALSE(saved.asteria_doubtful_words_first());
+ }
+ 
++// Fork: AI モデルを替えたときだけ、変換エンジンを起動し直す。
++TEST_F(KotoriSettingsBridgeTest, AiModelRestartsTheEngine) {
++  KotoriSettingsBridge bridge(&client_, &host_, reminder_);
++  QJsonObject config = Load(bridge).value("config").toObject();
++  EXPECT_EQ(config.value("asteria_ai_model").toInt(-1),
++            config::Config::ASTERIA_AI_MODEL_ACCURATE);
++  config["asteria_ai_model"] = config::Config::ASTERIA_AI_MODEL_LIGHT;
++  config::Config saved;
++  EXPECT_CALL(client_, SetConfig(_))
++      .WillOnce(DoAll(SaveArg<0>(&saved), Return(true)));
++  EXPECT_CALL(client_, Shutdown()).WillOnce(Return(true));
++  const QJsonObject result =
++      bridge.Handle(QJsonObject{{"op", "save"}, {"config", config}});
++  EXPECT_TRUE(result.value("ok").toBool());
++  EXPECT_EQ(result.value("notices").toArray().size(), 1);
++  EXPECT_EQ(saved.asteria_ai_model(), config::Config::ASTERIA_AI_MODEL_LIGHT);
++}
++
++// Fork: 入力中の予測。既定はオン。変えても変換エンジンは起動し直さない。
++TEST_F(KotoriSettingsBridgeTest, TabPrediction) {
++  KotoriSettingsBridge bridge(&client_, &host_, reminder_);
++  QJsonObject config = Load(bridge).value("config").toObject();
++  EXPECT_TRUE(config.value("asteria_tab_prediction").toBool(false));
++  config["asteria_tab_prediction"] = false;
++  config::Config saved;
++  EXPECT_CALL(client_, SetConfig(_))
++      .WillOnce(DoAll(SaveArg<0>(&saved), Return(true)));
++  EXPECT_CALL(client_, Shutdown()).Times(0);
++  EXPECT_TRUE(bridge.Handle(QJsonObject{{"op", "save"}, {"config", config}})
++                  .value("ok")
++                  .toBool());
++  EXPECT_FALSE(saved.asteria_tab_prediction());
++}
++
+ // Asteria: 新しい版の知らせ(docs/adr/0105)。既定はオン。切ったら asteria_updater.exe が読む update.ini に残る。
+ TEST_F(KotoriSettingsBridgeTest, AutoUpdateIsOnUntilTurnedOff) {
+   KotoriSettingsBridge bridge(&client_, &host_, reminder_);
+diff --git a/src/gui/config_dialog/web/settings.js b/src/gui/config_dialog/web/settings.js
+index 1e996ae..523b8a0 100644
+--- a/src/gui/config_dialog/web/settings.js
++++ b/src/gui/config_dialog/web/settings.js
+@@ -113,6 +113,13 @@
+         {
+           title: 'AI', items: [
+             { type: 'switch', key: 'kotori_lm_enabled', label: 'AI 変換を使う', desc: 'オフでは Mozc と同じ変換になります。' },
++            {
++              type: 'segmented', key: 'asteria_ai_model', label: 'AI モデル',
++              options: [[0, '高精度(GPU)'], [1, '軽量(CPU)']],
++              desc: '軽量は GPU のメモリを使いません。選ぶとすぐに切り替わります。',
++              search: 'GPU CPU VRAM メモリ mitsume genmai TinySwallow 軽い 速い ロード アンロード',
++              disabledWhen: () => !cfg().kotori_lm_enabled,
++            },
+             {
+               type: 'think', key: 'asteria_think_preset', label: '思考時間',
+               disabledWhen: () => !cfg().kotori_lm_enabled,
+@@ -193,15 +200,31 @@
+         },
+         {
+           title: '予測', items: [
+-            { type: 'switch', key: 'use_history_suggest', label: '入力履歴から予測する' },
+-            { type: 'switch', key: 'use_dictionary_suggest', label: '辞書から予測する' },
++            {
++              type: 'switch', key: 'asteria_tab_prediction', label: '入力中の予測を出す',
++              desc: 'オフでは、打っている途中に候補の窓を出さず、Tab も効きません。Space の変換は変わりません。',
++              search: 'Tab タブ サジェスト 候補の窓 消す 邪魔',
++            },
++            {
++              type: 'switch', key: 'use_history_suggest', label: '入力履歴から予測する',
++              disabledWhen: () => !cfg().asteria_tab_prediction,
++            },
++            {
++              type: 'switch', key: 'use_dictionary_suggest', label: '辞書から予測する',
++              disabledWhen: () => !cfg().asteria_tab_prediction,
++            },
+             {
+               type: 'switch', key: 'use_realtime_conversion', label: '1 番目に変換結果を出す',
+               example: 'きょうはいいてんき → 今日はいい天気',
++              disabledWhen: () => !cfg().asteria_tab_prediction,
++            },
++            {
++              type: 'stepper', key: 'suggestions_size', label: '予測の候補数', min: 1, max: 9, unit: '件',
++              disabledWhen: () => !cfg().asteria_tab_prediction,
+             },
+-            { type: 'stepper', key: 'suggestions_size', label: '予測の候補数', min: 1, max: 9, unit: '件' },
+             {
+               type: 'stepper', key: 'kotori_suggest_min_chars', label: '予測を出し始める文字数', min: 1, max: 5, unit: '文字',
++              disabledWhen: () => !cfg().asteria_tab_prediction,
+             },
+           ],
+         },
+@@ -1322,6 +1345,7 @@
+       incognito_mode: false, kotori_lm_enabled: true,
+       kotori_lm_quality: 1, asteria_think_level: 1, asteria_think_preset: 0, kotori_lm_correction: true, kotori_ai_typo_correction: false, kotori_live_conversion: false,
+       kotori_homophone_hints: false, kotori_romaji_english: false, asteria_use_integrated_gpu: true, asteria_candidate_theme: 0, asteria_settings_theme: 0, asteria_space_skips_reading_top: false, asteria_doubtful_words_first: true, asteria_mistake_action: 0,
++      asteria_ai_model: 0, asteria_tab_prediction: true,
+       use_local_usage_dictionary: true, kotori_recent_conversions: false,
+       character_form_rules: [
+         ['ア', 1, 1], ['A', 0, 2], ['0', 0, 2], ['(){}[]', 1, 2], ['.,', 0, 2], ['。、', 1, 1], ['・「」', 1, 1],
+diff --git a/src/gui/tool/BUILD.bazel b/src/gui/tool/BUILD.bazel
+index ba7b4dd..66a166e 100644
+--- a/src/gui/tool/BUILD.bazel
++++ b/src/gui/tool/BUILD.bazel
+@@ -77,6 +77,8 @@ mozc_cc_qt_library(
+         "//base:system_util",
+         "//base:util",
+         "//base:version",
++        "//client",
++        "//client:client_interface",
+         "//gui/about_dialog",
+         "//gui/administration_dialog",
+         "//gui/base:gui_base",
+@@ -86,6 +88,7 @@ mozc_cc_qt_library(
+         "//gui/error_message_dialog",
+         "//gui/post_install_dialog",
+         "//gui/word_register_dialog",
++        "//protocol:config_cc_proto",
+         "@com_google_absl//absl/flags:flag",
+         "@com_google_absl//absl/log",
+     ] + mozc_select(
+diff --git a/src/gui/tool/mozc_tool_libmain.cc b/src/gui/tool/mozc_tool_libmain.cc
+index e10ef08..9dd5282 100644
+--- a/src/gui/tool/mozc_tool_libmain.cc
++++ b/src/gui/tool/mozc_tool_libmain.cc
+@@ -30,6 +30,7 @@
+ #include "gui/tool/mozc_tool_libmain.h"
+ 
+ #include <QtGui>
++#include <memory>
+ #include <string>
+ 
+ #include "absl/flags/declare.h"
+@@ -37,8 +38,11 @@
+ #include "absl/log/log.h"
+ #include "base/init_mozc.h"
+ #include "base/run_level.h"
++#include "client/client.h"
++#include "client/client_interface.h"
+ #include "gui/base/debug_util.h"
+ #include "gui/tool/kotori_support_reminder.h"
++#include "protocol/config.pb.h"
+ 
+ #ifdef __APPLE__
+ #include <cstdlib>
+@@ -96,6 +100,29 @@ void SetFlagsFromEnv() {
+ }  // namespace
+ #endif  // __APPLE__
+ 
++namespace {
++
++// Fork: 画面を出さずに「AI モデル」を切り替える(tools/Asteria.cmd が呼ぶ)。うまくいけば 0 を返す。
++int SetAiModel(mozc::config::Config::AsteriaAiModel model) {
++  std::unique_ptr<mozc::client::ClientInterface> client =
++      mozc::client::ClientFactory::NewClient();
++  mozc::config::Config config;
++  if (!client->CheckVersionOrRestartServer() || !client->GetConfig(&config)) {
++    LOG(ERROR) << "Cannot read the config";
++    return -1;
++  }
++  config.set_asteria_ai_model(model);
++  if (!client->SetConfig(config)) {
++    LOG(ERROR) << "Cannot store the config";
++    return -1;
++  }
++  // 同じ AI でも起動し直す(環境変数を変えた後でも、今の設定で動くようにする)。
++  client->Shutdown();
++  return client->CheckVersionOrRestartServer() ? 0 : -1;
++}
++
++}  // namespace
++
+ int RunMozcTool(int argc, char *argv[]) {
+ #ifdef __APPLE__
+   // OSX's app won't accept command line flags.  Here we preset flags from
+@@ -139,7 +166,11 @@ int RunMozcTool(int argc, char *argv[]) {
+   mozc::gui::WinUtil::KeepJumpListUpToDate();
+ #endif  // _WIN32
+ 
+-  if (absl::GetFlag(FLAGS_mode) == "support_activation") {
++  if (absl::GetFlag(FLAGS_mode) == "ai_model_light") {
++    return SetAiModel(mozc::config::Config::ASTERIA_AI_MODEL_LIGHT);
++  } else if (absl::GetFlag(FLAGS_mode) == "ai_model_accurate") {
++    return SetAiModel(mozc::config::Config::ASTERIA_AI_MODEL_ACCURATE);
++  } else if (absl::GetFlag(FLAGS_mode) == "support_activation") {
+     return RunKotoriSupportActivation(argc, argv);
+   } else if (absl::GetFlag(FLAGS_mode) == "support_reminder") {
+     return RunKotoriSupportReminder(argc, argv);
+diff --git a/src/protocol/config.proto b/src/protocol/config.proto
+index 3ea759c..be71851 100644
+--- a/src/protocol/config.proto
++++ b/src/protocol/config.proto
+@@ -457,6 +457,17 @@ message Config {
+   // 文全体が、意味の通りそうな順に変わっていく(docs/adr/0104)。オフなら、先頭の文節の候補が順に出る。
+   optional bool asteria_doubtful_words_first = 228 [default = true];
+ 
++  // Fork: 本家が 229 から順に番号を足しても重ならないように、280 から使う。
++  // 変換に使う AI。GPU のある PC でも、GPU のメモリを使わない軽い AI を選べる。
++  enum AsteriaAiModel {
++    ASTERIA_AI_MODEL_ACCURATE = 0;  // genmai と TinySwallow(GPU。GPU がなければ mitsume)
++    ASTERIA_AI_MODEL_LIGHT = 1;     // mitsume(CPU)
++  }
++  optional AsteriaAiModel asteria_ai_model = 280
++      [default = ASTERIA_AI_MODEL_ACCURATE];
++  // 入力中の予測の窓と、Tab での予測。オフでも裏の候補作りは続け、Space の結果は変えない。
++  optional bool asteria_tab_prediction = 281 [default = true];
++
+   //////////////////////////////////////////////////////////////
+   //
+   // Cloud (300-319)
+diff --git a/src/rewriter/lm_rewriter.cc b/src/rewriter/lm_rewriter.cc
+index bbb1699..e2b965f 100644
+--- a/src/rewriter/lm_rewriter.cc
++++ b/src/rewriter/lm_rewriter.cc
+@@ -2303,11 +2303,11 @@ bool LmRewriter::KeepsTypingCorrection(const ConversionRequest& request,
+   return !request.config().kotori_lm_correction() || !EngineReadsKeys(request, reading);
+ }
+ 
+-bool LmRewriter::EcoMitsume(const config::Config& /*config*/) const {
++bool LmRewriter::EcoMitsume(const config::Config& config) const {
+   // Asteria: 変換の品質(Eco・Standard・High・Unreal)の設定はなくした(2026-12-21 の利用者の指示)。
+   // 形は PC で決まる: GPU のない PC は mitsume、使える内蔵 GPU か専用 GPU があれば LLM(Standard の中身)。
+-  // GPU のある PC で GPU を使わない Eco はもうない。前の版で Eco を選んでいた設定も GPU で動く。
+-  return false;
++  // Fork: GPU のある PC でも、設定の「AI モデル」で軽量を選べば GPU を使わない。
++  return config.asteria_ai_model() == config::Config::ASTERIA_AI_MODEL_LIGHT;
+ }
+ 
+ void LmRewriter::ApplyDeviceMode(const config::Config& config) const {
+@@ -2763,7 +2763,8 @@ std::string LmRewriter::CacheKey(const config::Config& config,
+                       static_cast<int>(config.kotori_lm_model()), ",",
+                       config.kotori_lm_model_path(), ",",
+                       config.kotori_lm_correction(), ",", config.kotori_ai_typo_correction(),
+-                      ",", ThinkPreset(config), "\x1f", context);
++                      ",", ThinkPreset(config), ",",
++                      static_cast<int>(config.asteria_ai_model()), "\x1f", context);
+ }
+ 
+ void LmRewriter::ClearPredictions() const {
+diff --git a/src/session/session.cc b/src/session/session.cc
+index 5fb6a04..304725a 100644
+--- a/src/session/session.cc
++++ b/src/session/session.cc
+@@ -3277,6 +3277,11 @@ bool Session::PredictAndConvert(commands::Command* command) {
+   if (context_->state() == ImeContext::CONVERSION) {
+     return ConvertNext(command);
+   }
++  // Fork: 「入力中の予測」がオフなら、打っている途中の Tab では何もしない(変換した後の Tab は今までどおり)。
++  if (!context_->GetConfig().asteria_tab_prediction() &&
++      !context_->GetRequest().mixed_conversion()) {
++    return DoNothing(command);
++  }
+ 
+   command->mutable_output()->set_consumed(true);
+   const bool predicted = context_->mutable_converter()->Predict(
+diff --git a/src/session/session_test.cc b/src/session/session_test.cc
+index ce49e3a..2ffa867 100644
+--- a/src/session/session_test.cc
++++ b/src/session/session_test.cc
+@@ -12019,6 +12019,22 @@ TEST_F(SessionMistakeNoticeTest, ListStaysClosedWithoutSpace) {
+   EXPECT_FALSE(command_.output().has_candidate_window());
+ }
+ 
++// Fork: 「入力中の予測」がオフなら、打っている途中の Tab では何も起きない。
++TEST_F(SessionMistakeNoticeTest, TabDoesNothingWithoutPrediction) {
++  auto config = std::make_shared<config::Config>(
++      config::ConfigHandler::DefaultConfig());
++  config->set_asteria_tab_prediction(false);
++  session_->SetConfig(config);
++  InsertCharacterChars("asitahakoremasuka", session_.get(), &command_);
++  ASSERT_EQ(session_->context().state(), ImeContext::COMPOSITION);
++  EXPECT_FALSE(command_.output().has_candidate_window());
++  EXPECT_TRUE(SendKey("Tab", session_.get(), &command_));
++  EXPECT_TRUE(command_.output().consumed());
++  EXPECT_EQ(session_->context().state(), ImeContext::COMPOSITION);
++  EXPECT_EQ(GetComposition(command_), "あしたはこれますか");
++  EXPECT_FALSE(command_.output().has_candidate_window());
++}
++
+ TEST_F(SessionMistakeNoticeTest, FixedFromTheStart) {
+   auto config = std::make_shared<config::Config>(
+       config::ConfigHandler::DefaultConfig());
