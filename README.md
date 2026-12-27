@@ -28,6 +28,8 @@ Asteria そのものの説明は[本家の README](https://github.com/aruiki/Ast
 
 本家の開発者が RTX 3060 の PC で測った値です（[測り方と全結果](docs/verification/light-limits-20261218.md)）。
 
+「思考時間」は高精度（GPU）のときだけ効きます。軽量（CPU）では変更できず、設定画面でも灰色になります。
+
 ## インストール
 
 インストーラー（`Asteria-Setup.exe`）は作っていません。本家の版を入れてから、このフォークの MSI を上から入れます。

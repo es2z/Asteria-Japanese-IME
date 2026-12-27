@@ -1,6 +1,7 @@
 es2z フォークの変更。0001〜0003 の後に当てる(作り直し方は README.md の「変更のしかた」)。
 
 - 設定 asteria_ai_model: 高精度(GPU)と軽量(CPU、mitsume)。替えたら変換エンジンを起動し直す
+- 軽量(CPU)では「思考時間」を変えられないようにし、理由を出す
 - 設定 asteria_tab_prediction: オフなら入力中の窓を出さず、Tab も効かない
 - mozc_tool の --mode=ai_model_light と ai_model_accurate
 
@@ -124,25 +125,54 @@ index 407ab62..f625193 100644
  // Asteria: 新しい版の知らせ(docs/adr/0105)。既定はオン。切ったら asteria_updater.exe が読む update.ini に残る。
  TEST_F(KotoriSettingsBridgeTest, AutoUpdateIsOnUntilTurnedOff) {
    KotoriSettingsBridge bridge(&client_, &host_, reminder_);
+diff --git a/src/gui/config_dialog/web/settings.css b/src/gui/config_dialog/web/settings.css
+index 2329568..85a643a 100644
+--- a/src/gui/config_dialog/web/settings.css
++++ b/src/gui/config_dialog/web/settings.css
+@@ -273,6 +273,9 @@ button, input, select { font: inherit; color: inherit; }
+ .row + .row { border-top: 1px solid var(--border); }
+ .row.disabled { opacity: .5; }
+ .row.disabled .control { pointer-events: none; }
++/* 変えられない理由を書いた行は、理由だけ薄くしない。 */
++.row.disabled.noted { opacity: 1; }
++.row.disabled.noted .row-label, .row.disabled.noted .control { opacity: .5; }
+ 
+ .row.flash { animation: flash 1.6s var(--ease); }
+ @keyframes flash {
+@@ -471,6 +474,7 @@ mark {
+ .think-range:disabled::-webkit-slider-thumb { box-shadow: 0 0 0 1px var(--border-strong); }
+ .think-range:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; border-radius: 4px; }
+ .think-range:disabled { opacity: .4; cursor: default; }
++.row.disabled .think-range:disabled { opacity: 1; }
+ 
+ /* 数 */
+ .stepper {
 diff --git a/src/gui/config_dialog/web/settings.js b/src/gui/config_dialog/web/settings.js
-index 1e996ae..523b8a0 100644
+index 1e996ae..b098aa0 100644
 --- a/src/gui/config_dialog/web/settings.js
 +++ b/src/gui/config_dialog/web/settings.js
-@@ -113,6 +113,13 @@
-         {
+@@ -114,9 +114,19 @@
            title: 'AI', items: [
              { type: 'switch', key: 'kotori_lm_enabled', label: 'AI 変換を使う', desc: 'オフでは Mozc と同じ変換になります。' },
-+            {
+             {
+-              type: 'think', key: 'asteria_think_preset', label: '思考時間',
 +              type: 'segmented', key: 'asteria_ai_model', label: 'AI モデル',
 +              options: [[0, '高精度(GPU)'], [1, '軽量(CPU)']],
 +              desc: '軽量は GPU のメモリを使いません。選ぶとすぐに切り替わります。',
 +              search: 'GPU CPU VRAM メモリ mitsume genmai TinySwallow 軽い 速い ロード アンロード',
-+              disabledWhen: () => !cfg().kotori_lm_enabled,
+               disabledWhen: () => !cfg().kotori_lm_enabled,
+             },
++            {
++              type: 'think', key: 'asteria_think_preset', label: '思考時間',
++              // 軽量(CPU)の mitsume は、いつも同じ量だけ計算する。目盛りは高精度(GPU)の AI にだけ効く。
++              note: () => (cfg().kotori_lm_enabled && cfg().asteria_ai_model === 1
++                ? '軽量(CPU)では変更できません。高精度(GPU)のときだけ使う設定です。' : ''),
++              disabledWhen: () => !cfg().kotori_lm_enabled || cfg().asteria_ai_model === 1,
 +            },
              {
-               type: 'think', key: 'asteria_think_preset', label: '思考時間',
-               disabledWhen: () => !cfg().kotori_lm_enabled,
-@@ -193,15 +200,31 @@
+               // 専用の GPU(VRAM 3 GB 以上)がある PC では何も変わらないので出さない。
+               type: 'switch', key: 'asteria_use_integrated_gpu', label: '内蔵 GPU で AI を動かす',
+@@ -193,15 +203,31 @@
          },
          {
            title: '予測', items: [
@@ -177,7 +207,39 @@ index 1e996ae..523b8a0 100644
              },
            ],
          },
-@@ -1322,6 +1345,7 @@
+@@ -643,6 +669,7 @@
+         cfg()[item.key] = v;
+         if (item.also) cfg()[item.also] = v;
+         scheduleSave();
++        refreshRows();
+       }
+       for (const b of buttons) {
+         const on = Number(b.dataset.value) === v;
+@@ -675,8 +702,10 @@
+     const ends = h('div', { class: 'think-ends', 'aria-hidden': 'true' },
+       h('span', { text: '速い' }), h('span', { text: '正確' }));
+     const box = h('div', { class: 'think' }, h('div', { class: 'think-head' }, name), input, ends);
+-    const row = rowShell(item, box);
++    const note = h('div', { class: 'row-desc row-note', id: newId('note') });
++    const row = rowShell(item, box, note);
+     input.setAttribute('aria-labelledby', row.labelId);
++    input.setAttribute('aria-describedby', note.id);
+     const show = (p) => {
+       const preset = THINK_PRESETS[p];
+       const k = (p - 1) / 7;
+@@ -698,6 +727,11 @@
+       const p = thinkPreset();
+       input.value = String(p);
+       show(p);
++      // 変えられない理由。値は残し、高精度(GPU)に戻したときにまた使う。
++      note.textContent = text(item.note) || '';
++      note.hidden = !note.textContent;
++      row.classList.toggle('noted', !note.hidden);
++      input.disabled = item.disabledWhen();
+     };
+     return row;
+   }
+@@ -1322,6 +1356,7 @@
        incognito_mode: false, kotori_lm_enabled: true,
        kotori_lm_quality: 1, asteria_think_level: 1, asteria_think_preset: 0, kotori_lm_correction: true, kotori_ai_typo_correction: false, kotori_live_conversion: false,
        kotori_homophone_hints: false, kotori_romaji_english: false, asteria_use_integrated_gpu: true, asteria_candidate_theme: 0, asteria_settings_theme: 0, asteria_space_skips_reading_top: false, asteria_doubtful_words_first: true, asteria_mistake_action: 0,
