@@ -110,7 +110,8 @@ jobs:
           if ($build -gt 65535) { throw "BUILD $build が 16 bit を超える" }
           # ローカルMSIも数値のBUILDを持つ。将来のCIはその公開番号より大きくする。
           if ($s -notmatch '(?m)^BUILD = (BUILD_OSS|\d+)\s*$') { throw "$f に BUILD の数値または BUILD_OSS がない" }
-          if ($Matches[1] -ne 'BUILD_OSS' -and [int]$Matches[1] -ge $build) { $build = [int]$Matches[1] + 1 }
+          # Fork: 実行番号が小さいので、「+ 1」だと毎回同じ版になり、上書きしても本体が入れ替わらなかった(2026-12-30)。
+          if ($Matches[1] -ne 'BUILD_OSS' -and [int]$Matches[1] -ge $build) { $build = [int]$Matches[1] + ${{ github.run_number }} }
           if ($build -gt 65535) { throw "BUILD $build が 16 bit を超える" }
           $s = $s -replace '(?m)^BUILD = (BUILD_OSS|\d+)\s*$', "BUILD = $build"
           [IO.File]::WriteAllText((Resolve-Path $f), $s)
