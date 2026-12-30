@@ -3,6 +3,7 @@ es2z フォークの変更。0001〜0003 の後に当てる(作り直し方は R
 - 設定 asteria_ai_model: 高精度(GPU)と軽量(CPU、mitsume)。替えたら変換エンジンを起動し直す
 - 軽量(CPU)では「思考時間」を変えられないようにし、理由を出す
 - 設定 asteria_tab_prediction: オフなら入力中の窓を出さず、Tab も効かない
+- 設定 asteria_alphanumeric_keeps_text: オンなら、かな・英数キーで確定せずに英字とひらがなを切り替える
 - mozc_tool の --mode=ai_model_light と ai_model_accurate
 
 diff --git a/src/engine/engine_converter.cc b/src/engine/engine_converter.cc
@@ -44,19 +45,20 @@ index 4b14d71..87c90a2 100644
    converter.KotoriHideSuggestionDisplay();
    EXPECT_TRUE(shown().empty());
 diff --git a/src/gui/config_dialog/kotori_settings_bridge.cc b/src/gui/config_dialog/kotori_settings_bridge.cc
-index 4844344..dc61031 100644
+index 4844344..5b7b633 100644
 --- a/src/gui/config_dialog/kotori_settings_bridge.cc
 +++ b/src/gui/config_dialog/kotori_settings_bridge.cc
-@@ -95,6 +95,8 @@ constexpr Field kFields[] = {
+@@ -95,6 +95,9 @@ constexpr Field kFields[] = {
      {"asteria_space_skips_reading_top", 0, 0},
      {"asteria_doubtful_words_first", 0, 0},
      {"asteria_mistake_action", 0, 2},
 +    {"asteria_ai_model", 0, 1},
 +    {"asteria_tab_prediction", 0, 0},
++    {"asteria_alphanumeric_keeps_text", 0, 0},
      {"kotori_recent_conversions", 0, 0},
  };
  
-@@ -381,11 +383,23 @@ QJsonObject KotoriSettingsBridge::Save(const QJsonObject &request) {
+@@ -381,11 +384,23 @@ QJsonObject KotoriSettingsBridge::Save(const QJsonObject &request) {
    if (config.asteria_use_integrated_gpu() != base_.asteria_use_integrated_gpu()) {
      notices.append(QString::fromUtf8("内蔵 GPU の設定は、PC を再起動すると有効になります。"));
    }
@@ -81,10 +83,10 @@ index 4844344..dc61031 100644
    const QJsonObject env = request.value("env").toObject();
    if (env.contains("imeHotKeyDisabled")) {
 diff --git a/src/gui/config_dialog/kotori_settings_bridge_test.cc b/src/gui/config_dialog/kotori_settings_bridge_test.cc
-index 407ab62..f625193 100644
+index 407ab62..08d8288 100644
 --- a/src/gui/config_dialog/kotori_settings_bridge_test.cc
 +++ b/src/gui/config_dialog/kotori_settings_bridge_test.cc
-@@ -349,6 +349,40 @@ TEST_F(KotoriSettingsBridgeTest, DoubtfulWordsFirst) {
+@@ -349,6 +349,55 @@ TEST_F(KotoriSettingsBridgeTest, DoubtfulWordsFirst) {
    EXPECT_FALSE(saved.asteria_doubtful_words_first());
  }
  
@@ -122,6 +124,21 @@ index 407ab62..f625193 100644
 +  EXPECT_FALSE(saved.asteria_tab_prediction());
 +}
 +
++// Fork: 英数に切り替えても確定しない設定。既定はオフ。
++TEST_F(KotoriSettingsBridgeTest, AlphanumericKeepsText) {
++  KotoriSettingsBridge bridge(&client_, &host_, reminder_);
++  QJsonObject config = Load(bridge).value("config").toObject();
++  EXPECT_FALSE(config.value("asteria_alphanumeric_keeps_text").toBool(true));
++  config["asteria_alphanumeric_keeps_text"] = true;
++  config::Config saved;
++  EXPECT_CALL(client_, SetConfig(_))
++      .WillOnce(DoAll(SaveArg<0>(&saved), Return(true)));
++  EXPECT_TRUE(bridge.Handle(QJsonObject{{"op", "save"}, {"config", config}})
++                  .value("ok")
++                  .toBool());
++  EXPECT_TRUE(saved.asteria_alphanumeric_keeps_text());
++}
++
  // Asteria: 新しい版の知らせ(docs/adr/0105)。既定はオン。切ったら asteria_updater.exe が読む update.ini に残る。
  TEST_F(KotoriSettingsBridgeTest, AutoUpdateIsOnUntilTurnedOff) {
    KotoriSettingsBridge bridge(&client_, &host_, reminder_);
@@ -148,7 +165,7 @@ index 2329568..85a643a 100644
  /* 数 */
  .stepper {
 diff --git a/src/gui/config_dialog/web/settings.js b/src/gui/config_dialog/web/settings.js
-index 1e996ae..b098aa0 100644
+index 1e996ae..6e9afb0 100644
 --- a/src/gui/config_dialog/web/settings.js
 +++ b/src/gui/config_dialog/web/settings.js
 @@ -114,9 +114,19 @@
@@ -207,7 +224,19 @@ index 1e996ae..b098aa0 100644
              },
            ],
          },
-@@ -643,6 +669,7 @@
+@@ -249,6 +275,11 @@
+               options: [[-1, '既定(MS-IME と同じ)'], [2, 'MS-IME'], [1, 'ATOK'], [3, 'ことえり'], [0, '自分で変えた割り当て']],
+               filter: ([v]) => v !== 0 || state.env.keymapCustomized || cfg().session_keymap === 0,
+             },
++            {
++              type: 'switch', key: 'asteria_alphanumeric_keeps_text', label: '英数に切り替えても確定しない',
++              desc: '打っている文字を残したまま、かな・英数キーなどで英字とひらがなを切り替えます。オフでは、確定して日本語入力を切ります。',
++              search: 'かなキー ひらがなキー 英数キー 無変換 未確定 トグル アルファベット',
++            },
+             {
+               type: 'button', label: 'キーを 1 つずつ変える', button: '変える…', action: () => openNative('keymap'),
+             },
+@@ -643,6 +674,7 @@
          cfg()[item.key] = v;
          if (item.also) cfg()[item.also] = v;
          scheduleSave();
@@ -215,7 +244,7 @@ index 1e996ae..b098aa0 100644
        }
        for (const b of buttons) {
          const on = Number(b.dataset.value) === v;
-@@ -675,8 +702,10 @@
+@@ -675,8 +707,10 @@
      const ends = h('div', { class: 'think-ends', 'aria-hidden': 'true' },
        h('span', { text: '速い' }), h('span', { text: '正確' }));
      const box = h('div', { class: 'think' }, h('div', { class: 'think-head' }, name), input, ends);
@@ -227,7 +256,7 @@ index 1e996ae..b098aa0 100644
      const show = (p) => {
        const preset = THINK_PRESETS[p];
        const k = (p - 1) / 7;
-@@ -698,6 +727,11 @@
+@@ -698,6 +732,11 @@
        const p = thinkPreset();
        input.value = String(p);
        show(p);
@@ -239,11 +268,11 @@ index 1e996ae..b098aa0 100644
      };
      return row;
    }
-@@ -1322,6 +1356,7 @@
+@@ -1322,6 +1361,7 @@
        incognito_mode: false, kotori_lm_enabled: true,
        kotori_lm_quality: 1, asteria_think_level: 1, asteria_think_preset: 0, kotori_lm_correction: true, kotori_ai_typo_correction: false, kotori_live_conversion: false,
        kotori_homophone_hints: false, kotori_romaji_english: false, asteria_use_integrated_gpu: true, asteria_candidate_theme: 0, asteria_settings_theme: 0, asteria_space_skips_reading_top: false, asteria_doubtful_words_first: true, asteria_mistake_action: 0,
-+      asteria_ai_model: 0, asteria_tab_prediction: true,
++      asteria_ai_model: 0, asteria_tab_prediction: true, asteria_alphanumeric_keeps_text: false,
        use_local_usage_dictionary: true, kotori_recent_conversions: false,
        character_form_rules: [
          ['ア', 1, 1], ['A', 0, 2], ['0', 0, 2], ['(){}[]', 1, 2], ['.,', 0, 2], ['。、', 1, 1], ['・「」', 1, 1],
@@ -336,10 +365,10 @@ index e10ef08..9dd5282 100644
    } else if (absl::GetFlag(FLAGS_mode) == "support_reminder") {
      return RunKotoriSupportReminder(argc, argv);
 diff --git a/src/protocol/config.proto b/src/protocol/config.proto
-index 3ea759c..be71851 100644
+index 3ea759c..6ed8024 100644
 --- a/src/protocol/config.proto
 +++ b/src/protocol/config.proto
-@@ -457,6 +457,17 @@ message Config {
+@@ -457,6 +457,20 @@ message Config {
    // 文全体が、意味の通りそうな順に変わっていく(docs/adr/0104)。オフなら、先頭の文節の候補が順に出る。
    optional bool asteria_doubtful_words_first = 228 [default = true];
  
@@ -353,6 +382,9 @@ index 3ea759c..be71851 100644
 +      [default = ASTERIA_AI_MODEL_ACCURATE];
 +  // 入力中の予測の窓と、Tab での予測。オフでも裏の候補作りは続け、Space の結果は変えない。
 +  optional bool asteria_tab_prediction = 281 [default = true];
++  // 英数への切り替え(かな・英数キーなど)で、打っている文字を確定せずに、英字とひらがなを切り替える。
++  // オフなら、確定して直接入力にする(カード 84)。
++  optional bool asteria_alphanumeric_keeps_text = 282 [default = false];
 +
    //////////////////////////////////////////////////////////////
    //
@@ -387,10 +419,68 @@ index bbb1699..e2b965f 100644
  
  void LmRewriter::ClearPredictions() const {
 diff --git a/src/session/session.cc b/src/session/session.cc
-index 5fb6a04..304725a 100644
+index 5fb6a04..c12f88a 100644
 --- a/src/session/session.cc
 +++ b/src/session/session.cc
-@@ -3277,6 +3277,11 @@ bool Session::PredictAndConvert(commands::Command* command) {
+@@ -1030,7 +1030,7 @@ bool Session::SendKeyPrecompositionState(commands::Command* command) {
+     case keymap::PrecompositionState::INSERT_FULL_SPACE:
+       return InsertSpaceFullWidth(command);
+     case keymap::PrecompositionState::TOGGLE_ALPHANUMERIC_MODE:
+-      return KotoriUsesDirectForAlphanumeric()
++      return KotoriAlphanumericKeyCommits()
+                  ? KotoriAlphanumericToDirect(command)
+                  : ToggleAlphanumericMode(command);
+     case keymap::PrecompositionState::REVERT:
+@@ -1051,7 +1051,7 @@ bool Session::SendKeyPrecompositionState(commands::Command* command) {
+     case keymap::PrecompositionState::COMPOSITION_MODE_FULL_ALPHANUMERIC:
+       return CompositionModeFullASCII(command);
+     case keymap::PrecompositionState::COMPOSITION_MODE_HALF_ALPHANUMERIC:
+-      return KotoriUsesDirectForAlphanumeric()
++      return KotoriAlphanumericKeyCommits()
+                  ? KotoriAlphanumericToDirect(command)
+                  : CompositionModeHalfASCII(command);
+     case keymap::PrecompositionState::COMPOSITION_MODE_SWITCH_KANA_TYPE:
+@@ -1239,7 +1239,7 @@ bool Session::SendKeyCompositionState(commands::Command* command) {
+       return TranslateHalfASCII(command);
+ 
+     case keymap::CompositionState::TOGGLE_ALPHANUMERIC_MODE:
+-      return KotoriUsesDirectForAlphanumeric()
++      return KotoriAlphanumericKeyCommits()
+                  ? KotoriAlphanumericToDirect(command)
+                  : ToggleAlphanumericMode(command);
+ 
+@@ -1256,7 +1256,7 @@ bool Session::SendKeyCompositionState(commands::Command* command) {
+       return CompositionModeFullASCII(command);
+ 
+     case keymap::CompositionState::COMPOSITION_MODE_HALF_ALPHANUMERIC:
+-      return KotoriUsesDirectForAlphanumeric()
++      return KotoriAlphanumericKeyCommits()
+                  ? KotoriAlphanumericToDirect(command)
+                  : CompositionModeHalfASCII(command);
+ 
+@@ -1408,7 +1408,7 @@ bool Session::SendKeyConversionState(commands::Command* command) {
+       return TranslateHalfASCII(command);
+ 
+     case keymap::ConversionState::TOGGLE_ALPHANUMERIC_MODE:
+-      return KotoriUsesDirectForAlphanumeric()
++      return KotoriAlphanumericKeyCommits()
+                  ? KotoriAlphanumericToDirect(command)
+                  : ToggleAlphanumericMode(command);
+ 
+@@ -2688,6 +2688,12 @@ bool Session::KotoriUsesDirectForAlphanumeric() const {
+              commands::Context::PASSWORD;
+ }
+ 
++bool Session::KotoriAlphanumericKeyCommits() const {
++  // Fork: 設定がオンなら、元の Mozc と同じく、打っている文字を残して英字とひらがなを切り替える。
++  return KotoriUsesDirectForAlphanumeric() &&
++         !context_->GetConfig().asteria_alphanumeric_keeps_text();
++}
++
+ bool Session::KotoriAlphanumericToDirect(commands::Command* command) {
+   // Kotori: 半角英数のモード(「A」に下線。IME オンのまま英字を未確定で打つ)に入らず、
+   // 直接入力にする(カード 84)。未確定の文字は確定する。英数キー、言語バーやアプリからの
+@@ -3277,6 +3283,11 @@ bool Session::PredictAndConvert(commands::Command* command) {
    if (context_->state() == ImeContext::CONVERSION) {
      return ConvertNext(command);
    }
@@ -402,11 +492,76 @@ index 5fb6a04..304725a 100644
  
    command->mutable_output()->set_consumed(true);
    const bool predicted = context_->mutable_converter()->Predict(
+diff --git a/src/session/session.h b/src/session/session.h
+index f54b633..4393cfb 100644
+--- a/src/session/session.h
++++ b/src/session/session.h
+@@ -213,6 +213,8 @@ class Session {
+   bool KotoriAlphanumericToDirect(mozc::commands::Command* command);
+   // デスクトップの通常の欄なら true(スマートフォン向けとパスワード欄は除く)。
+   bool KotoriUsesDirectForAlphanumeric() const;
++  // Fork: 英数に切り替えるキーで、打っている文字を確定するか。
++  bool KotoriAlphanumericKeyCommits() const;
+ 
+   // Switch the composition mode.
+   bool CompositionModeHiragana(mozc::commands::Command* command);
 diff --git a/src/session/session_test.cc b/src/session/session_test.cc
-index ce49e3a..2ffa867 100644
+index ce49e3a..e36dba6 100644
 --- a/src/session/session_test.cc
 +++ b/src/session/session_test.cc
-@@ -12019,6 +12019,22 @@ TEST_F(SessionMistakeNoticeTest, ListStaysClosedWithoutSpace) {
+@@ -11862,6 +11862,51 @@ TEST_F(SessionTest, KotoriAlphanumericKeysTurnImeOff) {
+   EXPECT_EQ(GetComposition(command), "あ");
+ }
+ 
++// Fork: 設定がオンなら、英数に切り替えるキーで確定せず、英字とひらがなを行き来する。
++TEST_F(SessionTest, AlphanumericKeysKeepTextWhenAsked) {
++  MockEngine engine;
++  std::shared_ptr<MockConverter> converter = CreateEngineConverterMock(&engine);
++  auto config = std::make_shared<config::Config>(
++      config::ConfigHandler::DefaultConfig());
++  config->set_session_keymap(config::Config::ATOK);
++  config->set_asteria_alphanumeric_keeps_text(true);
++  auto key_map_manager = std::make_shared<keymap::KeyMapManager>(*config);
++  for (const absl::string_view key : {"Kana", "Eisu"}) {
++    Session session(engine);
++    InitSessionToPrecomposition(&session);
++    session.SetConfig(config);
++    session.SetKeyMapManager(key_map_manager);
++    commands::Command command;
++
++    // 打っている途中: 文字を残して英字になり、もう一度押すとひらがなに戻る。
++    EXPECT_TRUE(SendKey("a", &session, &command));
++    EXPECT_TRUE(SendKey(key, &session, &command));
++    EXPECT_FALSE(command.output().has_result());
++    EXPECT_EQ(session.context().state(), ImeContext::COMPOSITION);
++    EXPECT_EQ(GetComposition(command), "あ");
++    EXPECT_TRUE(command.output().status().activated());
++    EXPECT_EQ(command.output().status().mode(), commands::HALF_ASCII);
++    EXPECT_TRUE(SendKey("b", &session, &command));
++    EXPECT_EQ(GetComposition(command), "あb");
++    EXPECT_TRUE(SendKey(key, &session, &command));
++    EXPECT_FALSE(command.output().has_result());
++    EXPECT_EQ(command.output().status().mode(), commands::HIRAGANA);
++    EXPECT_TRUE(SendKey("i", &session, &command));
++    EXPECT_EQ(GetComposition(command), "あbい");
++    EXPECT_TRUE(SendKey("Enter", &session, &command));
++    ASSERT_TRUE(command.output().has_result());
++    EXPECT_EQ(command.output().result().value(), "あbい");
++
++    // 何も打っていないとき: 日本語入力は切らずに、モードだけが行き来する。
++    EXPECT_TRUE(SendKey(key, &session, &command));
++    EXPECT_EQ(session.context().state(), ImeContext::PRECOMPOSITION);
++    EXPECT_EQ(command.output().status().mode(), commands::HALF_ASCII);
++    EXPECT_TRUE(SendKey(key, &session, &command));
++    EXPECT_EQ(session.context().state(), ImeContext::PRECOMPOSITION);
++    EXPECT_EQ(command.output().status().mode(), commands::HIRAGANA);
++  }
++}
++
+ 
+ // Asteria: Space で変換して確定した回数と、1番目の候補のまま確定したかを数える(ダッシュボードの数字)。
+ TEST_F(SessionTest, KotoriUsageCountsSpaceConversionsAndFirstCandidates) {
+@@ -12019,6 +12064,22 @@ TEST_F(SessionMistakeNoticeTest, ListStaysClosedWithoutSpace) {
    EXPECT_FALSE(command_.output().has_candidate_window());
  }
  
